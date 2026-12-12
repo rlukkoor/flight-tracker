@@ -87,6 +87,7 @@ header{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .pill.blue{background:var(--accent-soft);color:var(--accent)}
 .st .sub{font-size:12.5px;color:var(--muted);margin-top:3px;font-variant-numeric:tabular-nums;white-space:nowrap}
 .empty{padding:28px 16px;color:var(--muted);text-align:center}
+.cov{padding:12px 16px;font-size:13px;color:var(--muted);background:var(--bg);border-bottom:1px solid var(--line)}
 
 /* fleet */
 .fleet{display:grid;grid-template-columns:1fr 1fr;gap:0}
@@ -473,7 +474,10 @@ function readAc(r, nowMs) {
 const ui = { airport: null, tab: "ground", airlines: null, src: "", updated: 0, ok: false, err: "" };
 let planes = new Map();       // hex -> aircraft with .state
 const prevState = new Map();  // hex -> last state, to spot landings and takeoffs
-let events = [];              // { kind: "landed"|"departed", at, a }
+let events = [];              // { kind: "landed"|"departed", at, a, lost }
+const missing = new Map();    // hex -> { a, since } for planes that just dropped out of the feed
+const assumed = new Map();    // hex -> { a, at } landed here, then the signal was lost on the ground or on final
+const ASSUME_MS = 30 * 60e3;
 let pollTimer = null;
 
 function classify(a, apt) {
@@ -528,6 +532,24 @@ async function pollAirport() {
       prevState.set(a.hex, st);
       next.set(a.hex, a);
     }
+    // Planes that vanished: on short final or on the ground here, they almost certainly landed
+    // and went out of a receiver's view (common where no receiver is close to the airport).
+    const tNow = Date.now();
+    for (const [hex, a] of planes) if (!next.has(hex) && !missing.has(hex)) missing.set(hex, { a, since: tNow });
+    for (const [hex, m] of missing) {
+      if (next.has(hex)) { missing.delete(hex); continue; }
+      if (tNow - m.since < 15e3) continue; // wait out short signal gaps
+      missing.delete(hex);
+      const a = m.a;
+      const onFinal = a.state === "arriving" && a.dist < 8 && a.alt != null && a.alt < 3000;
+      const landedHere = a.state === "taxi" || a.state === "parked" || (a.state === "runway" && a.runway === "landing");
+      if (onFinal || landedHere) {
+        const g = { ...a, state: "assumed" };
+        assumed.set(hex, { a: g, at: tNow });
+        if (onFinal) addEvent("landed", g, true);
+      }
+    }
+    for (const [hex, x] of assumed) if (next.has(hex) || tNow - x.at > ASSUME_MS) assumed.delete(hex);
     planes = next;
     events = events.filter((e) => Date.now() - e.at < EVENT_KEEP_MS);
     Object.assign(ui, { ok: true, src: j.src || "", updated: Date.now(), err: "" });
@@ -539,15 +561,15 @@ async function pollAirport() {
   renderBoard();
   pollTimer = setTimeout(pollAirport, POLL_MS);
 }
-function addEvent(kind, a) {
+function addEvent(kind, a, lost = false) {
   if (events.some((e) => e.kind === kind && e.a.hex === a.hex && Date.now() - e.at < 10 * 60e3)) return;
-  events.unshift({ kind, at: Date.now(), a: { ...a } });
+  events.unshift({ kind, at: Date.now(), a: { ...a }, lost });
 }
 
 function setAirport(apt, push = true) {
   if (!apt) return;
   ui.airport = apt;
-  planes = new Map(); prevState.clear(); events = [];
+  planes = new Map(); prevState.clear(); events = []; missing.clear(); assumed.clear();
   ui.ok = false; ui.updated = 0;
   // Recent airports, newest first.
   let rec = [];
@@ -593,14 +615,17 @@ function lists() {
   arr.sort((x, y) => (x.eta ?? 999) - (y.eta ?? 999));
   dep.sort((x, y) => x.dist - y.dist);
   const ev = events.filter((e) => passes(e.a));
-  return { ground, arr, dep, landed: ev.filter((e) => e.kind === "landed"), departed: ev.filter((e) => e.kind === "departed") };
+  const gone = [...assumed.values()].filter((x) => passes(x.a)).sort((x, y) => y.at - x.at);
+  const airborne = all.filter((a) => !(a.state === "parked" || a.state === "taxi" || a.state === "runway")).length;
+  return { ground, gone, airborne, arr, dep, landed: ev.filter((e) => e.kind === "landed"), departed: ev.filter((e) => e.kind === "departed") };
 }
 function renderTiles(L) {
   const t = (key, label, n, sub) => `<button type="button" class="tile${ui.tab === key ? " on" : ""}" data-tab="${key}"><div class="k">${label}</div><div class="v">${n}</div><div class="s">${sub}</div></button>`;
   const taxi = L.ground.filter((a) => a.state !== "parked").length;
+  const groundSub = `${taxi} moving${L.gone.length ? ` &middot; ${L.gone.length} landed, out of view` : ""}`;
   const fleetN = new Set([...L.ground, ...L.arr, ...L.dep].map((a) => a.t).filter(Boolean)).size;
   $("#tiles").innerHTML = [
-    t("ground", "On the ground", L.ground.length, `${taxi} moving`),
+    t("ground", "On the ground", L.ground.length + L.gone.length, groundSub),
     t("arrivals", "Arrivals", L.arr.length, `${L.landed.length} landed recently`),
     t("departures", "Departures", L.dep.length, `${L.departed.length} departed recently`),
     t("fleet", "Fleet", fleetN, "aircraft types now"),
@@ -647,10 +672,16 @@ function renderBoard() {
     html += section("On the runway", rw.map((a) => rowHtml(a, `<span class="pill ${a.runway === "landing" ? "blue" : "go"}">${a.runway === "landing" ? "Landing" : "Taking off"}</span>`, `${nf(a.gs)} kt`)));
     html += section("Taxiing", tx.sort((x, y) => (y.gs ?? 0) - (x.gs ?? 0)).map((a) => { const l = recentLanding(a); return rowHtml(a, `<span class="pill warn">Taxiing</span>`, `${nf(a.gs)} kt${l ? " &middot; landed " + ago(l.at) : ""}`); }));
     html += section("Parked", pk.sort((x, y) => (x.cs || "~").localeCompare(y.cs || "~")).map((a) => { const l = recentLanding(a); return rowHtml(a, `<span class="pill">Parked</span>`, l ? "landed " + ago(l.at) : a.cs ? "" : "no flight number"); }));
-    if (!html) html = `<div class="empty">${loading ? "Loading&hellip;" : "No aircraft on the ground reported right now. Ground coverage depends on how close a receiver is to the airport; big airports are usually well covered."}</div>`;
+    html += section("Landed, now out of view", L.gone.map((x) => rowHtml(x.a, `<span class="pill">Likely taxiing or at the gate</span>`, `landed ~${ago(x.at)}`)));
+    const code = esc(ui.airport.iata || ui.airport.icao);
+    const cov = `Receivers can see ${L.airborne} aircraft in the air around ${code}, but none close enough to the airport to pick up planes on the ground.`;
+    if (!loading && !L.ground.length && L.airborne > 0) {
+      html = `<div class="cov">${cov} ${L.gone.length ? "Flights below were seen landing and stay listed for 30 minutes." : "Flights seen landing will be listed here for 30 minutes while this page is open."}</div>` + html;
+    }
+    if (!html) html = `<div class="empty">${loading ? "Loading&hellip;" : "No aircraft reported at or around the airport right now. The receivers that cover this area may be offline."}</div>`;
   } else if (ui.tab === "arrivals") {
     html += section("Arriving", L.arr.map((a) => rowHtml(a, `<span class="pill blue">${a.eta != null ? "~" + Math.max(1, Math.round(a.eta)) + " min" : "Arriving"}</span>`, `${altTxt(a)} &middot; ${nf(a.dist)} nm`)));
-    html += section("Landed", L.landed.map((e) => rowHtml(e.a, `<span class="pill go">Landed</span>`, `${fmtTime(e.at)} &middot; ${ago(e.at)}`)));
+    html += section("Landed", L.landed.map((e) => rowHtml(e.a, `<span class="pill go">Landed</span>`, e.lost ? `~${fmtTime(e.at)} &middot; out of view on final` : `${fmtTime(e.at)} &middot; ${ago(e.at)}`)));
     if (!html) html = `<div class="empty">${loading ? "Loading&hellip;" : "No arrivals in sight right now."}</div>`;
   } else if (ui.tab === "departures") {
     html += section("Departing", L.dep.map((a) => rowHtml(a, `<span class="pill go">Climbing</span>`, `${altTxt(a)} &middot; ${nf(a.dist)} nm out`)));
@@ -882,7 +913,7 @@ function renderFlight() {
   const leg = flightLeg();
   const live = liveStatus(a);
   let pill = live ? `<span class="pill ${live[1]}">${live[0]}</span>` : "";
-  if (fl.lost) pill = `<span class="pill">Out of range</span>`;
+  if (fl.lost || a?.state === "assumed") pill = `<span class="pill">Out of view</span>`;
   if (!a && fa?.status) pill = `<span class="pill ${/cancel/i.test(fa.status) ? "bad" : /delay/i.test(fa.status) ? "warn" : ""}">${esc(fa.status.split("/")[0].trim())}</span>`;
   // Photo of this aircraft, or a drawn side view of its type.
   const sil = silhouette(category(t, a?.category), airlineColor(cs));
@@ -977,7 +1008,7 @@ $("#qform").addEventListener("submit", async (e) => {
 document.addEventListener("click", (e) => {
   const row = e.target.closest?.(".row[data-hex]");
   if (row) {
-    const a = planes.get(row.dataset.hex) || events.find((x) => x.a.hex === row.dataset.hex)?.a;
+    const a = planes.get(row.dataset.hex) || assumed.get(row.dataset.hex)?.a || events.find((x) => x.a.hex === row.dataset.hex)?.a;
     if (a) openFlight({ a });
     return;
   }

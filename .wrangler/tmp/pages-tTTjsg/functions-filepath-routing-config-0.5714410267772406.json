@@ -1,0 +1,29 @@
+{
+  "routes": [
+    {
+      "routePath": "/api/flight",
+      "mountPath": "/api",
+      "method": "GET",
+      "module": [
+        "api/flight.js:onRequestGet"
+      ]
+    },
+    {
+      "routePath": "/api/live",
+      "mountPath": "/api",
+      "method": "GET",
+      "module": [
+        "api/live.js:onRequestGet"
+      ]
+    },
+    {
+      "routePath": "/api/lookup",
+      "mountPath": "/api",
+      "method": "GET",
+      "module": [
+        "api/lookup.js:onRequestGet"
+      ]
+    }
+  ],
+  "baseURL": "/"
+}
