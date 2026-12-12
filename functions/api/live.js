@@ -1,43 +1,82 @@
-// Cloudflare Pages Function: GET /api/live?lat=..&lon=..&r=..
-// Fallback for the zoomed in live feed when the browser can't reach the
-// providers directly. Tries adsb.fi, airplanes.live, then adsb.lol, and
-// returns { now, ac, src } with ADSBexchange v2 style aircraft records.
+// Cloudflare Pages Function: live aircraft from the volunteer ADS-B networks.
+//   GET /api/live?lat=32.73&lon=-117.19&r=60   aircraft within r nm of a point (5 to 250)
+//   GET /api/live?cs=UAL123                   aircraft using a callsign
+//   GET /api/live?hex=a1b2c3                  aircraft with a transponder code
+//   GET /api/live?reg=N12345                  aircraft with a registration
+// Tries adsb.fi, then airplanes.live, then adsb.lol, and returns
+// { now, ac, src } with ADSBexchange v2 style records. Answers are cached for a
+// few seconds so several viewers share one upstream request (adsb.fi allows
+// about one request per second).
 
-const SOURCES = [
-  ["adsb.fi", (la, lo, r) => `https://opendata.adsb.fi/api/v3/lat/${la}/lon/${lo}/dist/${r}`],
-  ["airplanes.live", (la, lo, r) => `https://api.airplanes.live/v2/point/${la}/${lo}/${r}`],
-  ["adsb.lol", (la, lo, r) => `https://api.adsb.lol/v2/point/${la}/${lo}/${r}`],
-];
+const SOURCES = {
+  point: [
+    ["adsb.fi", (la, lo, r) => `https://opendata.adsb.fi/api/v3/lat/${la}/lon/${lo}/dist/${r}`],
+    ["airplanes.live", (la, lo, r) => `https://api.airplanes.live/v2/point/${la}/${lo}/${r}`],
+    ["adsb.lol", (la, lo, r) => `https://api.adsb.lol/v2/point/${la}/${lo}/${r}`],
+  ],
+  cs: [
+    ["adsb.fi", (v) => `https://opendata.adsb.fi/api/v2/callsign/${v}`],
+    ["airplanes.live", (v) => `https://api.airplanes.live/v2/callsign/${v}`],
+    ["adsb.lol", (v) => `https://api.adsb.lol/v2/callsign/${v}`],
+  ],
+  hex: [
+    ["adsb.fi", (v) => `https://opendata.adsb.fi/api/v2/hex/${v}`],
+    ["airplanes.live", (v) => `https://api.airplanes.live/v2/hex/${v}`],
+    ["adsb.lol", (v) => `https://api.adsb.lol/v2/hex/${v}`],
+  ],
+  reg: [
+    ["adsb.fi", (v) => `https://opendata.adsb.fi/api/v2/registration/${v}`],
+    ["airplanes.live", (v) => `https://api.airplanes.live/v2/reg/${v}`],
+    ["adsb.lol", (v) => `https://api.adsb.lol/v2/reg/${v}`],
+  ],
+};
+
+const json = (obj, status = 200, maxAge = 0) =>
+  new Response(JSON.stringify(obj), {
+    status,
+    headers: { "content-type": "application/json", "cache-control": maxAge ? `public, max-age=${maxAge}` : "no-store" },
+  });
 
 export async function onRequestGet(context) {
   const u = new URL(context.request.url);
-  const la = Number(u.searchParams.get("lat")), lo = Number(u.searchParams.get("lon"));
-  const r = Math.max(5, Math.min(250, Math.round(Number(u.searchParams.get("r")) || 100)));
-  if (!isFinite(la) || !isFinite(lo) || Math.abs(la) > 90 || Math.abs(lo) > 180) {
-    return new Response('{"error":"bad position"}', { status: 400, headers: { "content-type": "application/json" } });
+  const p = u.searchParams;
+  let kind, args, key;
+  if (p.get("cs")) {
+    const v = p.get("cs").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8);
+    kind = "cs"; args = [v]; key = `cs=${v}`;
+  } else if (p.get("hex")) {
+    const v = p.get("hex").toLowerCase().replace(/[^0-9a-f]/g, "").slice(0, 6);
+    kind = "hex"; args = [v]; key = `hex=${v}`;
+  } else if (p.get("reg")) {
+    const v = p.get("reg").toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 10);
+    kind = "reg"; args = [v]; key = `reg=${v}`;
+  } else {
+    const la = Number(p.get("lat")), lo = Number(p.get("lon"));
+    const r = Math.max(5, Math.min(250, Math.round(Number(p.get("r")) || 60)));
+    if (!isFinite(la) || !isFinite(lo) || Math.abs(la) > 90 || Math.abs(lo) > 180) return json({ error: "bad position" }, 400);
+    // Round so nearby viewers share a cached answer.
+    const LA = la.toFixed(2), LO = lo.toFixed(2);
+    kind = "point"; args = [LA, LO, r]; key = `pt=${LA},${LO},${r}`;
   }
-  // Round so nearby viewers share a cached answer for a few seconds.
-  const LA = la.toFixed(1), LO = lo.toFixed(1);
+  if (!args[0]) return json({ error: "nothing to look up" }, 400);
 
-  let cache = null, key = null;
+  let cache = null, ck = null;
   try {
     cache = caches.default;
-    key = new Request(new URL(`/__cache/live?${LA},${LO},${r}`, u).toString());
-    const hit = await cache.match(key);
+    ck = new Request(new URL(`/__cache/live?${key}`, u).toString());
+    const hit = await cache.match(ck);
     if (hit) return hit;
   } catch {}
 
   const errors = [];
-  for (const [name, url] of SOURCES) {
+  for (const [name, url] of SOURCES[kind]) {
     const ac = new AbortController(), to = setTimeout(() => ac.abort(), 6000);
     try {
-      const res = await fetch(url(LA, LO, r), { headers: { accept: "application/json" }, signal: ac.signal });
+      const res = await fetch(url(...args), { headers: { accept: "application/json" }, signal: ac.signal });
       if (!res.ok) { errors.push(`${name} ${res.status}`); continue; }
       const d = await res.json();
-      const out = new Response(JSON.stringify({ now: d.now || Date.now(), ac: d.ac || d.aircraft || [], src: name }), {
-        headers: { "content-type": "application/json", "cache-control": "public, max-age=4" },
-      });
-      if (cache) context.waitUntil(cache.put(key, out.clone()).catch(() => {}));
+      const out = json({ now: d.now || Date.now(), ac: d.ac || d.aircraft || [], src: name }, 200, 4);
+      if (cache) context.waitUntil(cache.put(ck, out.clone()).catch(() => {}));
       return out;
     } catch (e) {
       errors.push(`${name} ${e.name === "AbortError" ? "timeout" : "error"}`);
@@ -45,5 +84,5 @@ export async function onRequestGet(context) {
       clearTimeout(to);
     }
   }
-  return new Response(JSON.stringify({ error: errors.join(", ") }), { status: 502, headers: { "content-type": "application/json" } });
+  return json({ error: errors.join(", ") }, 502);
 }
