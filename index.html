@@ -221,7 +221,7 @@ const ROUTES_CDN = "https://cdn.jsdelivr.net/gh/GumDropSoftware/overhead-routes"
 // Airliner Atlas, the sibling site with a page per aircraft type. Set this to its real address.
 const ATLAS_URL = "https://airliner-atlas.pages.dev/";
 // ICAO type codes that have a page in Airliner Atlas so far. Add codes as new families go live.
-const ATLAS_TYPES = { B788: "Boeing 787-8", B789: "Boeing 787-9", B78X: "Boeing 787-10" };
+const ATLAS_TYPES = { B788: "Boeing 787-8", B789: "Boeing 787-9", B78X: "Boeing 787-10", A359: "Airbus A350-900", A35K: "Airbus A350-1000", A388: "Airbus A380-800" };
 const atlasLink = (t) => (ATLAS_TYPES[t] ? ATLAS_URL + "#/type/" + encodeURIComponent(t) : "");
 const NON_AIRLINE = new Set(["RCH","RRR","CNV","PAT","SAM","VVF","CFC","ASY","GAF","IAM","FAF","BAF","HKY","CTM","RFF","PLF","MMF","AME","NAF","SHF","EJA","LXJ","XOJ","VJT","EJM","JRE","TWY"]);
 
